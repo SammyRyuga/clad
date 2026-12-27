@@ -424,6 +424,9 @@ public:
   /// reverse_forw. The pullback may not re-execute the callee, so the caller
   /// saves and restores the memory the call writes.
   std::set<const clang::Expr*> NonReplayingCalls;
+  /// A reverse_forw needed by another call to the same function must not
+  /// supply an extra adjoint here.
+  std::set<const clang::CallExpr*> SkipReverseForw;
   /// The calls in this function whose pullback clad generates from a body
   /// that touches memory only by storing into its pointer parameters
   /// (touchesOnlyOutputs). That pullback leaves the stores out, so it reads

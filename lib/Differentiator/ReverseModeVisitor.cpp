@@ -36,7 +36,6 @@
 #include "clang/AST/StmtCXX.h"
 #include "clang/AST/TemplateBase.h"
 #include "clang/AST/Type.h"
-#include "clang/Analysis/AnalysisDeclContext.h"
 #include "clang/Basic/ExceptionSpecificationType.h"
 #include "clang/Basic/LLVM.h" // for clang::isa
 #include "clang/Basic/Lambda.h"
@@ -2788,17 +2787,9 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     }
 
     SourceLocation Loc = CE->getExprLoc();
-    bool shouldWrapInStdMove = false;
-    bool isCastSem = false;
-    // std::forward and the one-argument std::move are casts: the adjoint of
-    // the result is the adjoint of the argument.
-    if (clang::AnalysisDeclContext::isInStdNamespace(FD) &&
-        (FDName == "forward" ||
-         (FDName == "move" && FD->getNumParams() == 1))) {
-      isCastSem = true;
-      if (!FD->getReturnType()->isLValueReferenceType())
-        shouldWrapInStdMove = true;
-    }
+    bool isCastSem = utils::isStdMoveOrForward(FD);
+    bool shouldWrapInStdMove =
+        isCastSem && !FD->getReturnType()->isLValueReferenceType();
 
     auto NArgs = FD->getNumParams();
 
@@ -2822,7 +2813,16 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     calleeFnForwPassReq.Mode = DiffMode::reverse_mode_forward_pass;
     calleeFnForwPassReq.BaseFunctionName =
         clad::utils::ComputeEffectiveFnName(FD);
-    FunctionDecl* calleeFnForwPassFD = FindDerivedFunction(calleeFnForwPassReq);
+    FunctionDecl* calleeFnForwPassFD = nullptr;
+    if (!m_DiffReq.SkipReverseForw.count(InBody)) {
+      calleeFnForwPassFD = FindDerivedFunction(calleeFnForwPassReq);
+      // A mutually recursive reverse_forw may only be declared at this point.
+      if (!calleeFnForwPassFD &&
+          m_DiffReq.Mode == DiffMode::reverse_mode_forward_pass) {
+        calleeFnForwPassReq.DeclarationOnly = true;
+        calleeFnForwPassFD = FindDerivedFunction(calleeFnForwPassReq);
+      }
+    }
     // A pure element accessor called on the adjoint object gives the adjoint
     // of the element, as an elidable custom reverse_forw does.
     bool elideReverseForw =
@@ -3888,8 +3888,16 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
             m_DiffReq.Mode != DiffMode::reverse_mode_forward_pass;
         bool tapeStore =
             isInsideLoop() || (m_DiffReq.hasEarlyReturns() && !hoistPointers);
+        // A record containing a reference cannot be default-constructed
+        // and assigned later. A reverse_forw has no reverse sweep, so keep
+        // the pair in the block where the call initializes it.
+        bool keepLocal =
+            m_DiffReq.Mode == DiffMode::reverse_mode_forward_pass &&
+            returnType->isRecordType() &&
+            !utils::isValueInitializable(m_Sema, returnType);
         if (!tapeStore && !hoistPointers &&
-            (getCurrentScope()->isFunctionScope() || (anyRef && !allRefs)))
+            (getCurrentScope()->isFunctionScope() || (anyRef && !allRefs) ||
+             keepLocal))
           callRes = StoreAndRef(call);
         else if (tapeStore || !anyRef)
           callRes = GlobalStoreAndRef(call, /*prefix=*/"_t",

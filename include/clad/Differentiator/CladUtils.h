@@ -675,6 +675,9 @@ clang::Sema::SemaDiagnosticBuilder diag(
     /// __builtin_addressof.
     bool isAddressOfCall(const clang::CallExpr* CE);
 
+    /// std::forward and unary std::move pass through their argument's adjoint.
+    bool isStdMoveOrForward(const clang::FunctionDecl* FD);
+
     /// Returns true if the reverse-forward propagator for constructor \p CD is
     /// structurally elidable -- clad need not synthesize one because the plain
     /// construction plus the normal member-wise adjoint handling already covers

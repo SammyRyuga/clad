@@ -31,6 +31,7 @@
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/ExprObjC.h"
 #include "clang/AST/OperationKinds.h"
+#include "clang/AST/ParentMapContext.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Stmt.h"
 #include "clang/AST/StmtCXX.h"
@@ -2702,6 +2703,26 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
            });
   }
 
+  // Loading a scalar copies the value and drops the alias. Taking its
+  // address or binding another reference still needs the adjoint.
+  static bool loadsConstReference(const CallExpr* E) {
+    const FunctionDecl* FD = E->getDirectCallee();
+    if (!FD->getReturnType()->isReferenceType() ||
+        !E->getType().isConstQualified() || !E->getType()->isRealFloatingType())
+      return false;
+    const Expr* Child = E;
+    while (true) {
+      auto Parents = FD->getASTContext().getParents(*Child);
+      if (Parents.size() != 1)
+        return false;
+      if (const auto* Cast = Parents[0].get<ImplicitCastExpr>())
+        return Cast->getCastKind() == CK_LValueToRValue;
+      Child = Parents[0].get<ParenExpr>();
+      if (!Child)
+        return false;
+    }
+  }
+
   bool DiffCollector::VisitCallExpr(CallExpr* E) {
     // Check if we should look into this.
     DiffRequest request;
@@ -2712,7 +2733,35 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
     if (!FD || utils::isNoOpDestructorCall(E) || utils::isAddressOfCall(E))
       return true;
 
+    // A generated reverse_forw needs its callees' reverse_forws, but the
+    // custom pullback replaces the entire reverse sweep.
+    auto planForwardOnly = [this, E](DiffRequest& Forw) {
+      if (m_DiffRequestGraph.getNode(Forw))
+        return;
+      if (!Forw.CustomDerivative) {
+        if (!Forw->isDefined() ||
+            utils::hasUnusedReturnValue(m_Sema.getASTContext(), E))
+          return;
+        auto Walked = llvm::find(m_Traversed, Forw);
+        if (Walked != m_Traversed.end()) {
+          // Only this path walks reverse_forw requests. It queues each
+          // immediately after the walk, so this is a back edge.
+          // Direct recursion can use the function being built. Break a longer
+          // cycle with a declaration matching the pending definition.
+          if (m_ParentReq->Function == Forw.Function)
+            return;
+          Forw.UseRestoreTracker = Walked->UseRestoreTracker;
+          Forw.DeclarationOnly = true;
+        } else {
+          llvm::SaveAndRestore<DiffRequest*> Parent(m_ParentReq, &Forw);
+          TraverseFunctionDeclOnce(Forw);
+        }
+      }
+      m_DiffRequestGraph.addNode(Forw, /*isSource=*/true);
+    };
+
     bool nonDiff = false;
+    bool hasPointerOrRefReturn = false;
     bool hasNoMemoryInputForPointerOrRefReturn = false;
     // FIXME: We might want to support nested calls to differentiate/gradient
     // inside differentiated functions.
@@ -2843,6 +2892,27 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
       if (diagnoseByteCopy(E))
         return true;
 
+      if (m_ParentReq->Mode == DiffMode::reverse_mode_forward_pass) {
+        if (nonDiff || !utils::returnsAdjoint(FD->getReturnType()) ||
+            utils::isStdMoveOrForward(FD))
+          return true;
+        const FunctionDecl* Def = FD->getDefinition();
+        request.Function = Def ? Def : FD;
+        request.BaseFunctionName = utils::ComputeEffectiveFnName(FD);
+        request.Mode = DiffMode::reverse_mode_forward_pass;
+        request.CallContext = E;
+        request.UseRestoreTracker =
+            utils::shouldUseRestoreTracker(request.Function);
+        request.EnableLoopAnalysis = m_ParentReq->EnableLoopAnalysis;
+        if (!LookupCustomDerivativeDecl(request) &&
+            !request.UseRestoreTracker && loadsConstReference(E)) {
+          m_ParentReq->SkipReverseForw.insert(E);
+          return true;
+        }
+        planForwardOnly(request);
+        return true;
+      }
+
       request.inheritAnalysesFrom(*m_TopMostReq);
       request.EmitPortingHints = m_TopMostReq->EmitPortingHints;
       request.EnableErrorEstimation = m_TopMostReq->EnableErrorEstimation;
@@ -2864,8 +2934,8 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
       }
 
       QualType returnType = FD->getReturnType();
-      bool hasPointerOrRefReturn = utils::isNonConstReferenceType(returnType) ||
-                                   returnType->isPointerType();
+      hasPointerOrRefReturn = utils::isNonConstReferenceType(returnType) ||
+                              returnType->isPointerType();
       // Such a call moves a derivative through a global, whatever its
       // arguments.
       bool touchesGlobal = touchesActiveGlobal(E, FD);
@@ -3285,6 +3355,14 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
            (utils::returnsAdjoint(returnType) || shouldUseRestoreTracker ||
             utils::allocatesIntoRecordParam(request.Function)))) {
         m_DiffRequestGraph.addNode(forwPassRequest, /*isSource=*/true);
+      } else if (hasCustomPullback && !nonDiff &&
+                 utils::returnsAdjoint(returnType)) {
+        // A pointer or non-const reference has no output seed in the pullback.
+        // A seeded pullback must not also use an alias discovered elsewhere.
+        if (hasPointerOrRefReturn)
+          planForwardOnly(forwPassRequest);
+        else if (Saved.get())
+          Saved.get()->SkipReverseForw.insert(E);
       }
       if (!nonDiff && Saved.get() && request.PullbackStateParam.isNull() &&
           forwPassRequest.PullbackStateParam.isNull() &&

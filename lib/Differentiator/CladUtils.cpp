@@ -592,6 +592,12 @@ namespace clad {
       return DD && DD->isTrivial();
     }
 
+    bool isStdMoveOrForward(const FunctionDecl* FD) {
+      return FD->getIdentifier() && AnalysisDeclContext::isInStdNamespace(FD) &&
+             (FD->getName() == "forward" ||
+              (FD->getName() == "move" && FD->getNumParams() == 1));
+    }
+
     bool isAddressOfCall(const clang::CallExpr* CE) {
       const FunctionDecl* FD = CE->getDirectCallee();
       if (!FD || CE->getNumArgs() != 1)
